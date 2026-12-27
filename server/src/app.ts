@@ -5,6 +5,8 @@ import cookieParser from 'cookie-parser';
 import authMiddleware from './middleware/auth.middleware.js';
 import requireRole from './middleware/role.middleware.js';
 import errorMiddleware from './middleware/error.middleware.js';
+import serviceRoutes from './modules/services/services.routes.js';
+
 
 const app = express();
 app.use(
@@ -21,6 +23,7 @@ app.get('/api/health', (req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/services', serviceRoutes);
 app.use(errorMiddleware);
 
 export default app;

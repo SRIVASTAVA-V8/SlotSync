@@ -19,12 +19,25 @@ const slotSchema = new Schema(
       required: true,
     },
 
-    status: {
-      type: String,
-      enum: ['available', 'booked'],
-      default: 'available',
-    },
-
+  status: {
+  type: String,
+  enum: ['available', 'booked', 'unavailable'],
+  default: 'available',
+},
+unavailableReason: {
+  type: String,
+  trim: true,
+  maxlength: 250,
+},
+unavailableBy: {
+  type: Schema.Types.ObjectId,
+  ref: 'User',
+  default: null,
+},
+unavailableAt: {
+  type: Date,
+  default: null,
+},
     bookedBy: {
       type: Schema.Types.ObjectId,
       ref: 'User',

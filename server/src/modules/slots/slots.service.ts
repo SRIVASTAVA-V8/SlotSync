@@ -2,8 +2,19 @@
 import Service from '../../models/service.js';
 import Slot from '../../models/slots.js';
 
-import type { GenerateSlotsInput, UpdateSlotAvailabilityInput} from './slots.schema.js';
+import type {
+  GenerateSlotsInput,
+  UpdateSlotAvailabilityInput,
+} from './slots.schema.js';
 
+import {
+  istToUtc,
+  getIstDayRange,
+} from '../../utils/timezone.js';
+
+import { emitSlotUpdate } from '../../config/socket.js';
+
+// GENERATE SLOTS
 export const generateSlots = async (
   serviceId: string,
   input: GenerateSlotsInput
@@ -14,117 +25,134 @@ export const generateSlots = async (
     throw new Error('Service not found');
   }
 
-  const { fromDate, toDate, dailyStart, dailyEnd } = input;
+  if (!service.isActive) {
+    throw new Error('Cannot generate slots for inactive service');
+  }
 
   const durationMs = service.durationMins * 60 * 1000;
 
-  const [startHour, startMinute] = dailyStart
-    .split(':')
-    .map(Number);
+  const [startHours, startMinutes] =
+    input.dailyStart.split(':').map(Number);
 
-  const [endHour, endMinute] = dailyEnd
-    .split(':')
-    .map(Number);
+  const [endHours, endMinutes] =
+    input.dailyEnd.split(':').map(Number);
 
-  const startMinutes = startHour * 60 + startMinute;
-  const endMinutes = endHour * 60 + endMinute;
+  const dailyStartMinutes = startHours * 60 + startMinutes;
+  const dailyEndMinutes = endHours * 60 + endMinutes;
 
   const generatedSlots = [];
 
-  // Iterate through each calendar date, inclusively.
-  const currentDate = new Date(`${fromDate}T00:00:00.000Z`);
-  const lastDate = new Date(`${toDate}T00:00:00.000Z`);
+  const [fromYear, fromMonth, fromDay] =
+    input.fromDate.split('-').map(Number);
+
+  const [toYear, toMonth, toDay] =
+    input.toDate.split('-').map(Number);
+
+  const currentDate = new Date(
+    Date.UTC(fromYear, fromMonth - 1, fromDay)
+  );
+
+  const lastDate = new Date(
+    Date.UTC(toYear, toMonth - 1, toDay)
+  );
+
+  // Capture current time once for consistent filtering.
+  const now = new Date();
 
   while (currentDate <= lastDate) {
-    const dateString = currentDate.toISOString().slice(0, 10);
+    const date = [
+      currentDate.getUTCFullYear(),
+      String(currentDate.getUTCMonth() + 1).padStart(2, '0'),
+      String(currentDate.getUTCDate()).padStart(2, '0'),
+    ].join('-');
 
-    const dailyStartTime = new Date(
-      `${dateString}T${dailyStart}:00.000Z`
-    );
+    for (
+      let minute = dailyStartMinutes;
+      minute + service.durationMins <= dailyEndMinutes;
+      minute += service.durationMins
+    ) {
+      const hours = Math.floor(minute / 60);
+      const mins = minute % 60;
 
-    const dailyEndTime = new Date(
-      `${dateString}T${dailyEnd}:00.000Z`
-    );
+      const time = `${String(hours).padStart(2, '0')}:${String(
+        mins
+      ).padStart(2, '0')}`;
 
-    let slotStart = dailyStartTime.getTime();
+      // Convert IST input to UTC for MongoDB.
+      const startTime = istToUtc(date, time);
 
-    while (slotStart + durationMs <= dailyEndTime.getTime()) {
-      const slotEnd = slotStart + durationMs;
+      const endTime = new Date(
+        startTime.getTime() + durationMs
+      );
+
+      // Skip slots whose start time has passed.
+      if (startTime <= now) {
+        continue;
+      }
 
       generatedSlots.push({
         service: service._id,
-        startTime: new Date(slotStart),
-        endTime: new Date(slotEnd),
-        status: 'available',
+        startTime,
+        endTime,
+        status: 'available' as const,
         bookedBy: null,
       });
-
-      slotStart = slotEnd;
     }
 
-    // Advance by one UTC calendar day.
     currentDate.setUTCDate(currentDate.getUTCDate() + 1);
   }
 
   if (generatedSlots.length === 0) {
     return {
       requestedSlots: 0,
-      message: 'No slots fit within the specified working hours',
+      insertedSlots: 0,
+      skippedSlots: 0,
+      message: 'No future slots to generate',
     };
   }
 
   try {
-    const insertedSlots = await Slot.insertMany(
+    const inserted = await Slot.insertMany(
       generatedSlots,
       { ordered: false }
     );
 
     return {
       requestedSlots: generatedSlots.length,
-      insertedSlots: insertedSlots.length,
-      skippedSlots: generatedSlots.length - insertedSlots.length,
+      insertedSlots: inserted.length,
+      skippedSlots: generatedSlots.length - inserted.length,
+      message: 'Slots generated successfully',
     };
-  } catch (error: unknown) {
-    // An unordered insert can insert valid documents and still
-    // throw when duplicate-key errors occur.
-    const mongoError = error as {
-      code?: number;
-      writeErrors?: Array<{ code?: number }>;
+  } catch (error) {
+    const bulkError = error as {
+      insertedDocs?: unknown[];
+      writeErrors?: { code?: number }[];
     };
 
-    const isDuplicateOnly =
-      mongoError.code === 11000 ||
-      (
-        Array.isArray(mongoError.writeErrors) &&
-        mongoError.writeErrors.length > 0 &&
-        mongoError.writeErrors.every(
-          (writeError) => writeError.code === 11000
-        )
-      );
+    // Only handle duplicate-key errors as skipped slots.
+    const writeErrors = bulkError.writeErrors;
 
-    if (!isDuplicateOnly) {
-      throw error;
+    if (
+      writeErrors?.length &&
+      writeErrors.every((writeError) => writeError.code === 11000)
+    ) {
+      const insertedCount = bulkError.insertedDocs?.length ?? 0;
+
+      return {
+        requestedSlots: generatedSlots.length,
+        insertedSlots: insertedCount,
+        skippedSlots: generatedSlots.length - insertedCount,
+        message: 'Existing slots were skipped',
+      };
     }
 
-    // Query the requested time range to report how many
-    // matching slots exist after the unordered insertion.
-    const firstStart = generatedSlots[0].startTime;
-    const lastEnd = generatedSlots[generatedSlots.length - 1].endTime;
-
-    const existingCount = await Slot.countDocuments({
-      service: service._id,
-      startTime: { $gte: firstStart, $lt: lastEnd },
-    });
-
-    return {
-      requestedSlots: generatedSlots.length,
-      insertedSlots: null,
-      existingOrInsertedSlots: existingCount,
-      message: 'Generation completed; duplicate slots were skipped',
-    };
+    // Validation and other database errors should not be hidden.
+    throw error;
   }
 };
 
+
+// UPDATE SLOT AVAILABILITY (ADMIN)
 export const updateSlotAvailability = async (
   serviceId: string,
   slotId: string,
@@ -136,6 +164,7 @@ export const updateSlotAvailability = async (
   const filter = {
     _id: slotId,
     service: serviceId,
+    startTime: { $gt: now },
     status: input.status === 'unavailable'
       ? 'available'
       : 'unavailable',
@@ -181,7 +210,11 @@ export const updateSlotAvailability = async (
     }
 
     if (existingSlot.status === 'booked') {
-      throw new Error('Booked slot cannot be marked unavailable');
+      throw new Error('Booked slots cannot be modified');
+    }
+
+    if (existingSlot.startTime <= now) {
+      throw new Error('Past slots cannot be modified');
     }
 
     throw new Error(
@@ -191,10 +224,28 @@ export const updateSlotAvailability = async (
     );
   }
 
+  // Emit only after the database update succeeds.
+  if (input.status === 'unavailable') {
+    emitSlotUpdate(
+      'slot:unavailable',
+      slot.service.toString(),
+      slot._id.toString(),
+      'unavailable'
+    );
+  } else {
+    emitSlotUpdate(
+      'slot:released',
+      slot.service.toString(),
+      slot._id.toString(),
+      'available'
+    );
+  }
+
   return slot;
 };
 
 
+// GET SLOTS BY DATE
 export const getSlotsByDate = async (
   serviceId: string,
   date: string
@@ -208,18 +259,13 @@ export const getSlotsByDate = async (
     throw new Error('Service not found');
   }
 
-  const startOfDay = new Date(`${date}T00:00:00.000Z`);
+  const { start, end } = getIstDayRange(date);
 
-  const endOfDay = new Date(startOfDay);
-  endOfDay.setUTCDate(endOfDay.getUTCDate() + 1);
-
-  const slots = await Slot.find({
+  return Slot.find({
     service: serviceId,
     startTime: {
-      $gte: startOfDay,
-      $lt: endOfDay,
+      $gte: start,
+      $lt: end,
     },
   }).sort({ startTime: 1 });
-
-  return slots;
 };

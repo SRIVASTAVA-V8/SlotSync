@@ -13,7 +13,7 @@ export const generateServiceSlots = async (
   next: NextFunction
 ) => {
   try {
-    const serviceId = req.params.id;
+    const serviceId = req.params.serviceId;
 
     if (typeof serviceId !== 'string') {
       return res.status(400).json({
@@ -80,6 +80,7 @@ export const changeSlotAvailability = async (
       const statusCodes: Record<string, number> = {
         'Slot not found': 404,
         'Booked slot cannot be marked unavailable': 409,
+        'Past slots cannot be modified': 409,
         'Slot is not currently available': 409,
         'Slot is not currently unavailable': 409,
       };

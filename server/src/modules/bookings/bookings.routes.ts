@@ -14,6 +14,17 @@ import {
 
 import validate from '../../middleware/validate.js';
 import authMiddleware from '../../middleware/auth.middleware.js';
+import rateLimit from '../../middleware/rateLimit.middleware.js';
+
+const bookingRateLimiter = rateLimit({
+  limit: 10,
+  windowSeconds: 60,
+  keyGenerator: (req) => {
+    return req.user?.userId
+      ? `book:${req.user.userId}`
+      : undefined;
+  },
+});
 
 const router = Router();
 
@@ -21,6 +32,7 @@ const router = Router();
 router.post(
   '/',
   authMiddleware,
+  bookingRateLimiter,
   validate(createBookingSchema),
   createBooking
 );
